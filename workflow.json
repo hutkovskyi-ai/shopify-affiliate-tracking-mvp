@@ -1,0 +1,658 @@
+{
+  "name": "MVP Affiliate Stand — Shopify",
+  "nodes": [
+    {
+      "id": "173d003d-d868-45d0-a7c1-8381874077cd",
+      "name": "Webhook - Клік",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "multipleMethods": false,
+        "httpMethod": "GET",
+        "path": "mvp/click",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "webhookNotice": "",
+        "options": {}
+      }
+    },
+    {
+      "id": "93ac79c5-05ab-4a74-ae4f-60754688526c",
+      "name": "Code - Згенерувати click_id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// ⚙️ НАЛАШТУВАННЯ: адреса твого dev-магазину\nconst STORE_URL = 'https://your-store.myshopify.com';\n\nconst q = $json.query || {};\nconst h = $json.headers || {};\nconst click_id = 'c_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);\n\n// (у Code-вузлі n8n немає глобального URL — парсимо рядками)\nconst host = STORE_URL.replace(/^https?:\\/\\//i, '').split('/')[0].toLowerCase();\nlet path = '/';\nif (q.url) {\n  const s = String(q.url);\n  if (s.startsWith('/') && !s.startsWith('//')) path = s;            // відносний шлях\n  else {\n    const m = s.match(/^https?:\\/\\/([^\\/?#]+)(.*)$/i);\n    if (m && m[1].toLowerCase() === host) path = m[2] || '/';         // лише свій домен (без open redirect)\n  }\n}\nconst [p, hash] = path.split('#');\nconst target_url = 'https://' + host + p + (p.includes('?') ? '&' : '?') +\n  'click_id=' + encodeURIComponent(click_id) + (hash ? '#' + hash : '');\n\nreturn [{ json: {\n  click_id,\n  clicked_at: new Date().toISOString(),\n  partner_id: q.pid || 'unknown',\n  sub_id: q.sub || '',\n  target_url,\n  ip: (h['x-forwarded-for'] || h['x-real-ip'] || '').split(',')[0].trim(),\n  user_agent: h['user-agent'] || '',\n  referer: h['referer'] || '',\n}}];",
+        "notice": ""
+      }
+    },
+    {
+      "id": "e7d6d851-cbd7-4137-b525-561f91e9b790",
+      "name": "Google Sheets - Записати клік",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        448,
+        0
+      ],
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Clicks"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "267c935a-a951-47f1-ae61-642c41fd9114",
+      "name": "Respond - Редірект у магазин",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        672,
+        0
+      ],
+      "parameters": {
+        "enableResponseOutput": false,
+        "generalNotice": "",
+        "respondWith": "redirect",
+        "redirectURL": "={{ $('Code - Згенерувати click_id').item.json.target_url }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "d843059d-50c1-4b3b-bfb8-4375c4689b11",
+      "name": "Webhook - Shopify orders/paid",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        416
+      ],
+      "parameters": {
+        "multipleMethods": false,
+        "httpMethod": "POST",
+        "path": "mvp/shopify-order",
+        "authentication": "none",
+        "responseMode": "onReceived",
+        "contentTypeNotice": "",
+        "options": {}
+      }
+    },
+    {
+      "id": "fb2b153b-e5b5-4758-a767-2b6b6d5c5cee",
+      "name": "Code - Розібрати замовлення",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        416
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const o = $json.body || {};\n\n// 1) click_id з атрибутів кошика (ставить скрипт у темі)\nconst attrs = Object.fromEntries((o.note_attributes || []).map(a => [a.name, a.value]));\nlet click_id = attrs.click_id || '';\nlet source = click_id ? 'note_attributes' : '';\n\n// 2) Фолбек: landing_site / referring_site містить ?click_id=\nif (!click_id) {\n  for (const f of [o.landing_site, o.referring_site]) {\n    const m = String(f || '').match(/[?&]click_id=([^&#]+)/);\n    if (m) { click_id = decodeURIComponent(m[1]); source = 'landing_site'; break; }\n  }\n}\n\nreturn [{ json: {\n  order_id: String(o.id || ''),\n  order_name: o.name || '',\n  click_id,\n  amount: o.total_price || '0',\n  currency: o.currency || '',\n  financial_status: o.financial_status || '',\n  is_test: o.test === true,\n  paid_at: o.processed_at || o.updated_at || new Date().toISOString(),\n  attribution_source: source || 'none',\n}}];",
+        "notice": ""
+      }
+    },
+    {
+      "id": "14048c5c-f0c2-4310-8dec-904414880b35",
+      "name": "IF - Є click_id?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        448,
+        416
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.click_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": false,
+        "options": {}
+      }
+    },
+    {
+      "id": "9f8e3510-cbc2-4d3f-98a5-126c8ba28bdc",
+      "name": "Google Sheets - Перевірити дубль",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        672,
+        320
+      ],
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Conversions"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "order_id",
+              "lookupValue": "={{ $('Code - Розібрати замовлення').item.json.order_id }}"
+            }
+          ]
+        },
+        "combineFilters": "AND",
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "df43650a-e14f-413c-acb6-40fa430aa630",
+      "name": "IF - Нове замовлення?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        896,
+        320
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.order_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": false,
+        "options": {}
+      }
+    },
+    {
+      "id": "559c9fab-241e-436c-9329-3124fcab624a",
+      "name": "Google Sheets - Знайти клік",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1120,
+        224
+      ],
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Clicks"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "click_id",
+              "lookupValue": "={{ $('Code - Розібрати замовлення').item.json.click_id }}"
+            }
+          ]
+        },
+        "combineFilters": "AND",
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "ccfe5dc9-09c7-43a1-b744-c1836f79bb35",
+      "name": "Code - Підготувати постбек",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        224
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// ⚙️ НАЛАШТУВАННЯ\nconst POSTBACK_BASE = 'https://your-n8n.example.com/webhook/mvp/postback'; // тест-партнер у цьому ж воркфлоу\nconst COMMISSION_RATE = 0.10; // 10% від суми замовлення\n\nconst ord = $('Code - Розібрати замовлення').first().json;\nconst click = $input.first().json || {};\nconst payout = (parseFloat(ord.amount || 0) * COMMISSION_RATE).toFixed(2);\n\nconst params = { click_id: ord.click_id, order_id: ord.order_id, payout, currency: ord.currency, status: 'approved' };\nconst qs = Object.entries(params).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');\n\nreturn [{ json: {\n  ...ord,\n  partner_id: click.partner_id || 'unknown',\n  sub_id: click.sub_id || '',\n  payout,\n  postback_url: POSTBACK_BASE + (POSTBACK_BASE.includes('?') ? '&' : '?') + qs,\n}}];",
+        "notice": ""
+      }
+    },
+    {
+      "id": "19a453e0-ebf6-4b14-acdb-bd86d821d476",
+      "name": "HTTP - Надіслати постбек",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1568,
+        224
+      ],
+      "parameters": {
+        "curlImport": "",
+        "method": "GET",
+        "url": "={{ $json.postback_url }}",
+        "authentication": "none",
+        "provideSslCertificates": false,
+        "sendQuery": false,
+        "sendHeaders": false,
+        "sendBody": false,
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "autodetect"
+            }
+          },
+          "timeout": 10000
+        },
+        "infoMessage": ""
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "a4543a38-feae-4251-b40f-cafec58c28b9",
+      "name": "Code - Рядок конверсії",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        224
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const p = $('Code - Підготувати постбек').first().json;\nconst r = $input.first().json || {};\nreturn [{ json: {\n  order_id: p.order_id,\n  order_name: p.order_name,\n  click_id: p.click_id,\n  partner_id: p.partner_id,\n  sub_id: p.sub_id,\n  amount: p.amount,\n  currency: p.currency,\n  payout: p.payout,\n  financial_status: p.financial_status,\n  is_test: p.is_test,\n  paid_at: p.paid_at,\n  attribution_source: p.attribution_source,\n  postback_url: p.postback_url,\n  postback_http_code: r.statusCode ?? (r.error ? 'error' : ''),\n  postback_at: new Date().toISOString(),\n}}];",
+        "notice": ""
+      }
+    },
+    {
+      "id": "71ba6847-1d1d-4690-86fb-33e7bef936be",
+      "name": "Google Sheets - Записати конверсію",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2016,
+        224
+      ],
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Conversions"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "2a5de8cc-551f-4877-b43e-87762491790f",
+      "name": "NoOp - Дубль, пропускаємо",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        416
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "6d7a6527-ebba-4457-ba09-ab40b7071052",
+      "name": "NoOp - Органічне замовлення",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        672,
+        512
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "6008a052-de6a-4e2c-8a67-d5b6742fe267",
+      "name": "Webhook - Постбек (тест-партнер)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        736
+      ],
+      "parameters": {
+        "multipleMethods": false,
+        "httpMethod": "GET",
+        "path": "mvp/postback",
+        "authentication": "none",
+        "responseMode": "onReceived",
+        "contentTypeNotice": "",
+        "options": {}
+      }
+    },
+    {
+      "id": "7a9d0414-ff85-45ba-a63e-ed60bbc5f271",
+      "name": "Code - Розібрати постбек",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        736
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const q = $json.query || {};\nreturn [{ json: {\n  received_at: new Date().toISOString(),\n  click_id: q.click_id || '',\n  order_id: q.order_id || '',\n  payout: q.payout || '',\n  currency: q.currency || '',\n  status: q.status || '',\n  raw_query: JSON.stringify(q),\n}}];",
+        "notice": ""
+      }
+    },
+    {
+      "id": "5dc10ae1-99e0-4a3a-89c1-a3456c9e1732",
+      "name": "Google Sheets - Лог постбеку",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        448,
+        736
+      ],
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Postbacks"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook - Клік": {
+      "main": [
+        [
+          {
+            "node": "Code - Згенерувати click_id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Згенерувати click_id": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Записати клік",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets - Записати клік": {
+      "main": [
+        [
+          {
+            "node": "Respond - Редірект у магазин",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Shopify orders/paid": {
+      "main": [
+        [
+          {
+            "node": "Code - Розібрати замовлення",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Розібрати замовлення": {
+      "main": [
+        [
+          {
+            "node": "IF - Є click_id?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF - Є click_id?": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Перевірити дубль",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "NoOp - Органічне замовлення",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets - Перевірити дубль": {
+      "main": [
+        [
+          {
+            "node": "IF - Нове замовлення?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF - Нове замовлення?": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Знайти клік",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "NoOp - Дубль, пропускаємо",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets - Знайти клік": {
+      "main": [
+        [
+          {
+            "node": "Code - Підготувати постбек",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Підготувати постбек": {
+      "main": [
+        [
+          {
+            "node": "HTTP - Надіслати постбек",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP - Надіслати постбек": {
+      "main": [
+        [
+          {
+            "node": "Code - Рядок конверсії",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Рядок конверсії": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Записати конверсію",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Постбек (тест-партнер)": {
+      "main": [
+        [
+          {
+            "node": "Code - Розібрати постбек",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Розібрати постбек": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Лог постбеку",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
